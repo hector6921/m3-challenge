@@ -1,0 +1,117 @@
+name: Build & Push API
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "api/**"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write      # for WIF
+      contents: read
+
+    env:
+      REGION: us-central1
+      REPO_NAME: apps-3    # <- change if you want a different AR repo name
+
+    outputs:
+      image_sha: ${{ steps.build_push.outputs.image_sha }}
+      image_latest: ${{ steps.build_push.outputs.image_latest }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Cache only if api/package-lock.json exists
+      - name: Use Node.js 20 (cached)
+        if: ${{ hashFiles('api/package-lock.json') != '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: api/package-lock.json
+
+      # Fallback: no cache when there's no lockfile yet
+      - name: Use Node.js 20 (no cache)
+        if: ${{ hashFiles('api/package-lock.json') == '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+
+      - name: Auth to GCP (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+          export_default_credentials: true
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Ensure Artifact Registry repo exists
+        env:
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          REGION: ${{ env.REGION }}
+          REPO_NAME: ${{ env.REPO_NAME }}
+        run: |
+          set -euo pipefail
+          gcloud services enable artifactregistry.googleapis.com --project "$PROJECT_ID"
+          # Create Docker-format repo if it doesn't exist (idempotent)
+          gcloud artifacts repositories describe "$REPO_NAME" \
+            --location="$REGION" \
+            --project="$PROJECT_ID" >/dev/null 2>&1 || \
+          gcloud artifacts repositories create "$REPO_NAME" \
+            --repository-format=DOCKER \
+            --location="$REGION" \
+            --project="$PROJECT_ID"
+
+      - name: Configure Docker to Artifact Registry
+        env:
+          REGION: ${{ env.REGION }}
+        run: gcloud auth configure-docker ${REGION}-docker.pkg.dev -q
+
+      - name: Install deps (API)
+        working-directory: api
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --package-lock-only --no-audit --no-fund
+            npm ci --no-audit --no-fund
+          fi
+
+      - name: Build & Push
+        id: build_push
+        working-directory: api
+        env:
+          REGION: ${{ env.REGION }}
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          REPO_NAME: ${{ env.REPO_NAME }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          REPO="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}"
+          IMAGE_SHA="${REPO}/api:${GIT_SHA}"
+          IMAGE_LATEST="${REPO}/api:latest"
+
+          # if your package.json has "docker:build" / "docker:push", keep using them.
+          # Otherwise, use docker directly (shown below).
+          # Build with Dockerfile in ./api
+          docker build -t "${IMAGE_SHA}" .
+          docker tag "${IMAGE_SHA}" "${IMAGE_LATEST}"
+
+          # Push both tags
+          docker push "${IMAGE_SHA}"
+          docker push "${IMAGE_LATEST}"
+
+          echo "image_sha=${IMAGE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_latest=${IMAGE_LATEST}" >> "$GITHUB_OUTPUT"
+
+      # Optional: expose the image to later jobs/workflows
+      - name: Set TF var for downstream jobs
+        run: echo "TF_VAR_api_image=${{ steps.build_push.outputs.image_sha }}" >> $GITHUB_ENV
+

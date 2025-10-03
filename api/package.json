@@ -1,0 +1,26 @@
+{
+  "name": "mini-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc -p .",
+    "start": "node dist/index.js",
+    "docker:build": "docker build -t $REPO/api:$PROJECT_ID .",
+    "docker:push": "docker push $REPO/api:$PROJECT_ID"
+  },
+  "dependencies": {
+    "@fastify/cors": "^8.5.0",
+    "fastify": "^4.28.1",
+    "fastify-socket.io": "^5.1.0",
+    "firebase-admin": "^12.5.0",
+    "ioredis": "^5.4.1",
+    "node-fetch": "^3.3.2",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "tsx": "^4.7.0",
+    "types-fastify-socket.io": "^0.0.1",
+    "typescript": "^5.5.4"
+  }
+}

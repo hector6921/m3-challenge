@@ -1,0 +1,25 @@
+name: Terraform
+on:
+  workflow_dispatch:
+  push:
+    paths: ["infra/**"]
+
+jobs:
+  tf:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Auth to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+      - name: Terraform Init/Apply
+        working-directory: infra
+        run: |
+          terraform init -backend-config="bucket=${{ secrets.GCP_PROJECT_ID }}" -backend-config="prefix=tf-state"
+          terraform apply -auto-approve     -var "project_id=${{ secrets.GCP_PROJECT_ID }}"             -var "region=us-central1"             -var "gpu_shared_token=${{ secrets.GPU_SHARED_TOKEN }}"             -var "redis_mode=memorystore"

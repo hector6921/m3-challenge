@@ -1,0 +1,141 @@
+name: Bootstrap GCP OIDC (One-Time)
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: "GCP Project ID"
+        type: string
+        required: true
+      pool:
+        description: "WIF Pool ID"
+        type: string
+        required: true
+        default: "github-pool"
+      provider:
+        description: "WIF Provider ID"
+        type: string
+        required: true
+        default: "github-oidc"
+      sa_id:
+        description: "Deploy Service Account ID (name before @)"
+        type: string
+        required: true
+        default: "deploy-bot"
+      github_owner:
+        description: "Your GitHub org/user"
+        type: string
+        required: true
+      github_repo:
+        description: "Your GitHub repo name"
+        type: string
+        required: true
+      auto_add_repo_secrets:
+        description: "Automatically add GCP_WIF_PROVIDER and GCP_SA_EMAIL to repo secrets (requires ADMIN_PAT secret)"
+        type: boolean
+        required: true
+        default: true
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard require bootstrap GCP SA key secret
+        env:
+          GCP_BOOTSTRAP_SA_KEY: ${{ secrets.GCP_BOOTSTRAP_SA_KEY }}
+        run: |
+          if [[ -z "${GCP_BOOTSTRAP_SA_KEY:-}" ]]; then
+            echo "::error::Missing secret GCP_BOOTSTRAP_SA_KEY (base64 of a JSON key for a temporary bootstrap SA with IAM Admin)"
+            exit 1
+          fi
+
+      - name: Write SA key to file
+        env:
+          GCP_BOOTSTRAP_SA_KEY: ${{ secrets.GCP_BOOTSTRAP_SA_KEY }}
+        run: |
+          echo "$GCP_BOOTSTRAP_SA_KEY" | base64 -d > /tmp/key.json
+          sudo apt-get update -y && sudo apt-get install -y jq
+
+      - name: Auth gcloud with bootstrap SA
+        run: |
+          gcloud auth activate-service-account --key-file=/tmp/key.json
+          gcloud config set project "${{ inputs.project_id }}"
+
+      - name: Enable required APIs
+        run: |
+          gcloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
+            run.googleapis.com artifactregistry.googleapis.com compute.googleapis.com vpcaccess.googleapis.com \
+            secretmanager.googleapis.com serviceusage.googleapis.com firestore.googleapis.com
+
+      - name: Create WIF Pool/Provider + SA + Roles
+        env:
+          PROJECT_ID: ${{ inputs.project_id }}
+          POOL_ID: ${{ inputs.pool }}
+          PROVIDER_ID: ${{ inputs.provider }}
+          SA_ID: ${{ inputs.sa_id }}
+          GH_OWNER: ${{ inputs.github_owner }}
+          GH_REPO: ${{ inputs.github_repo }}
+        run: |
+          set -euo pipefail
+
+          # Create pool if needed
+          if ! gcloud iam workload-identity-pools describe "$POOL_ID" --location=global >/dev/null 2>&1; then
+            gcloud iam workload-identity-pools create "$POOL_ID" \
+              --location=global --display-name="GitHub OIDC pool"
+          fi
+
+          # Create provider if needed
+          if ! gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
+            --workload-identity-pool="$POOL_ID" --location=global >/dev/null 2>&1; then
+            gcloud iam workload-identity-pools providers create-oidc "$PROVIDER_ID" \
+              --workload-identity-pool="$POOL_ID" --location=global --display-name="GitHub Provider" \
+              --issuer-uri="https://token.actions.githubusercontent.com" \
+              --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
+              --attribute-condition="assertion.repository=='${GH_OWNER}/${GH_REPO}'"
+          fi
+
+          # (Optional) Log provider path (not used in principalSet)
+          gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
+            --workload-identity-pool="$POOL_ID" --location=global --format='value(name)'
+
+          # Build POOL resource from PROJECT NUMBER
+          PN="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+          POOL_RESOURCE="projects/${PN}/locations/global/workloadIdentityPools/${POOL_ID}"
+
+          SA_EMAIL="${SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
+          if ! gcloud iam service-accounts describe "$SA_EMAIL" >/dev/null 2>&1; then
+            gcloud iam service-accounts create "$SA_ID" --display-name="GitHub Deploy Bot"
+          fi
+
+          # Bind WIF pool to SA (principalSet must reference the POOL)
+          gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" \
+            --role="roles/iam.workloadIdentityUser" \
+            --member="principalSet://iam.googleapis.com/${POOL_RESOURCE}/attribute.repository/${GH_OWNER}/${GH_REPO}"
+
+          # Grant deploy roles
+          roles=(roles/run.admin roles/artifactregistry.writer roles/secretmanager.admin roles/storage.objectAdmin roles/compute.admin roles/artifactregistry.admin roles/vpcaccess.admin roles/secretmanager.secretAccessor roles/serviceusage.serviceUsageAdmin roles/datastore.owner)
+          for r in "${roles[@]}"; do
+            gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+              --member="serviceAccount:${SA_EMAIL}" --role="$r"
+          done
+
+          echo "GCP_WIF_PROVIDER=$(gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" --workload-identity-pool="$POOL_ID" --location=global --format='value(name)')" | tee -a $GITHUB_ENV
+          echo "GCP_SA_EMAIL=$SA_EMAIL" | tee -a $GITHUB_ENV
+
+
+      - name: Optionally add outputs as repo secrets
+        if: ${{ inputs.auto_add_repo_secrets }}
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::warning::GH_TOKEN is not set. Skipping auto secret creation."; exit 0; fi
+          echo "Adding secrets to $REPO"
+          echo -n "${GCP_WIF_PROVIDER}" | gh secret set GCP_WIF_PROVIDER --repo "$REPO" --app actions
+          echo -n "${GCP_SA_EMAIL}" | gh secret set GCP_SA_EMAIL --repo "$REPO" --app actions
+          echo -n "${{ inputs.project_id }}" | gh secret set GCP_PROJECT_ID --repo "$REPO" --app actions
