@@ -1,5 +1,5 @@
 resource "google_compute_instance" "gpu_stub" {
-  name         = "gpu-stub2"
+  name         = "gpu-stub2-a"
   machine_type = "n1-standard-8"
   zone         = var.zone
   tags         = ["gpu-stub"]
